@@ -14,6 +14,8 @@
 
 #include <glib-unix.h>
 #include <gudev/gudev.h>
+#include <glib/gstdio.h>
+#include <unistd.h>
 #include <locale.h>
 #include <polkit/polkit.h>
 #include <stdlib.h>
@@ -86,6 +88,7 @@ typedef struct {
 
   PpdProfile active_profile;
   PpdProfile selected_profile;
+  gboolean restore_turbo;
   GPtrArray *probed_drivers;
   PpdDriverCpu *cpu_driver;
   PpdDriverPlatform *platform_driver;
@@ -203,10 +206,59 @@ driver_profile_support (PpdDriver *driver,
   return (ppd_driver_get_profiles (driver) & profile) != 0;
 }
 
+#define INTEL_NO_TURBO "/sys/devices/system/cpu/intel_pstate/no_turbo"
+#define INTEL_TURBO_PCT "/sys/devices/system/cpu/intel_pstate/turbo_pct"
+
+static PpdProfile
+base_profile (PpdProfile profile)
+{
+  return profile == PPD_PROFILE_POWER_SAVER_TURBO_OFF ? PPD_PROFILE_POWER_SAVER : profile;
+}
+
+static gboolean
+can_control_turbo (PpdApp *data)
+{
+  g_autofree char *path = ppd_utils_get_sysfs_path (INTEL_NO_TURBO);
+  g_autofree char *pct_path = ppd_utils_get_sysfs_path (INTEL_TURBO_PCT);
+  g_autofree char *pct = NULL;
+
+  return PPD_IS_DRIVER_INTEL_PSTATE (data->cpu_driver) &&
+         g_access (path, W_OK) == 0 &&
+         g_file_get_contents (pct_path, &pct, NULL, NULL) &&
+         g_ascii_strtoll (pct, NULL, 10) > 0;
+}
+
+static gboolean
+apply_turbo_profile (PpdApp *data, PpdProfile profile, GError **error)
+{
+  g_autofree char *path = ppd_utils_get_sysfs_path (INTEL_NO_TURBO);
+  g_autofree char *current = NULL;
+
+  if (profile != PPD_PROFILE_POWER_SAVER_TURBO_OFF) {
+    if (data->restore_turbo && !ppd_utils_write (path, "0", error))
+      return FALSE;
+    data->restore_turbo = FALSE;
+    return TRUE;
+  }
+
+  if (!g_file_get_contents (path, &current, NULL, error))
+    return FALSE;
+  if (g_str_equal (g_strstrip (current), "1"))
+    return TRUE;
+  if (!ppd_utils_write (path, "1", error))
+    return FALSE;
+
+  data->restore_turbo = TRUE;
+  return TRUE;
+}
+
 static gboolean
 get_profile_available (PpdApp     *data,
                        PpdProfile  profile)
 {
+  if (profile == PPD_PROFILE_POWER_SAVER_TURBO_OFF)
+    return can_control_turbo (data);
+
   return driver_profile_support (PPD_DRIVER (data->cpu_driver), profile) ||
          driver_profile_support (PPD_DRIVER (data->platform_driver), profile);
 }
@@ -264,8 +316,8 @@ get_profiles_variant (PpdApp *data)
     g_variant_builder_init (&asv_builder, G_VARIANT_TYPE ("a{sv}"));
     g_variant_builder_add (&asv_builder, "{sv}", "Profile",
                            g_variant_new_string (ppd_profile_to_str (profile)));
-    cpu = driver_profile_support (cpu_driver, profile);
-    platform = driver_profile_support (platform_driver, profile);
+    cpu = driver_profile_support (cpu_driver, base_profile (profile));
+    platform = driver_profile_support (platform_driver, base_profile (profile));
     if (cpu)
       g_variant_builder_add (&asv_builder, "{sv}", "CpuDriver",
                              g_variant_new_string (ppd_driver_get_driver_name (cpu_driver)));
@@ -507,7 +559,7 @@ apply_configuration (PpdApp *data)
     return FALSE;
 
   profile = ppd_profile_from_str (profile_str);
-  if (profile == PPD_PROFILE_UNSET) {
+  if (!get_profile_available (data, profile)) {
     g_debug ("Resetting invalid configuration profile '%s'", profile_str);
     g_key_file_remove_key (data->config, "State", "Profile", NULL);
     return FALSE;
@@ -834,6 +886,7 @@ activate_target_profile (PpdApp                      *data,
                          GError                     **error)
 {
   PpdProfile current_profile = data->active_profile;
+  PpdProfile driver_profile = base_profile (target_profile);
 
   g_info ("Setting active profile '%s' for reason '%s' (current: '%s')",
            ppd_profile_to_str (target_profile),
@@ -841,18 +894,18 @@ activate_target_profile (PpdApp                      *data,
            ppd_profile_to_str (current_profile));
 
   /* Try CPU first */
-  if (driver_profile_support (PPD_DRIVER (data->cpu_driver), target_profile) &&
+  if (driver_profile_support (PPD_DRIVER (data->cpu_driver), driver_profile) &&
       !ppd_driver_activate_profile (PPD_DRIVER (data->cpu_driver),
-                                    target_profile, reason, error)) {
+                                    driver_profile, reason, error)) {
     g_prefix_error (error, "Failed to activate CPU driver '%s': ",
                     ppd_driver_get_driver_name (PPD_DRIVER (data->cpu_driver)));
     return FALSE;
   }
 
   /* Then try platform */
-  if (driver_profile_support (PPD_DRIVER (data->platform_driver), target_profile) &&
+  if (driver_profile_support (PPD_DRIVER (data->platform_driver), driver_profile) &&
       !ppd_driver_activate_profile (PPD_DRIVER (data->platform_driver),
-                                                target_profile, reason, error)) {
+                                                driver_profile, reason, error)) {
     g_autoptr(GError) recovery_error = NULL;
 
     g_prefix_error (error, "Failed to activate platform driver '%s': ",
@@ -866,7 +919,7 @@ activate_target_profile (PpdApp                      *data,
               ppd_profile_to_str (current_profile));
 
     if (!ppd_driver_activate_profile (PPD_DRIVER (data->cpu_driver),
-                                      current_profile, PPD_PROFILE_ACTIVATION_REASON_INTERNAL,
+                                      base_profile (current_profile), PPD_PROFILE_ACTIVATION_REASON_INTERNAL,
                                       &recovery_error)) {
       g_warning ("Failed to revert CPU driver '%s': %s",
                   ppd_driver_get_driver_name (PPD_DRIVER (data->cpu_driver)),
@@ -876,7 +929,17 @@ activate_target_profile (PpdApp                      *data,
     return FALSE;
   }
 
-  actions_activate_profile (data->actions, target_profile);
+  if (!apply_turbo_profile (data, target_profile, error)) {
+    if (PPD_IS_DRIVER (data->cpu_driver))
+      ppd_driver_activate_profile (PPD_DRIVER (data->cpu_driver),
+                                   base_profile (current_profile), reason, NULL);
+    if (PPD_IS_DRIVER (data->platform_driver))
+      ppd_driver_activate_profile (PPD_DRIVER (data->platform_driver),
+                                   base_profile (current_profile), reason, NULL);
+    return FALSE;
+  }
+
+  actions_activate_profile (data->actions, driver_profile);
 
   data->active_profile = target_profile;
 
@@ -1036,7 +1099,7 @@ driver_profile_changed_cb (PpdDriver *driver,
            ppd_driver_get_driver_name (driver),
            ppd_profile_to_str (new_profile),
            ppd_profile_to_str (data->active_profile));
-  if (new_profile == data->active_profile)
+  if (new_profile == base_profile (data->active_profile))
     return;
 
   if (activate_target_profile (data, new_profile, PPD_PROFILE_ACTIVATION_REASON_INTERNAL, NULL))
@@ -1745,6 +1808,10 @@ on_logind_prepare_for_sleep_cb (GDBusConnection *connection,
 
   g_variant_get (parameters, "(b)", &start);
 
+  if (!start && data->active_profile == PPD_PROFILE_POWER_SAVER_TURBO_OFF &&
+      !apply_turbo_profile (data, data->active_profile, NULL))
+    g_warning ("Failed to disable Intel Turbo Boost after resume");
+
   if (start)
     g_debug ("System preparing for suspend");
   else
@@ -2254,6 +2321,8 @@ free_app_data (PpdApp *data)
   if (data == NULL)
     return;
 
+  if (!apply_turbo_profile (data, PPD_PROFILE_UNSET, NULL))
+    g_warning ("Failed to restore Intel Turbo Boost");
   stop_profile_drivers (data);
 
   g_clear_object (&data->platform_profile_client);
