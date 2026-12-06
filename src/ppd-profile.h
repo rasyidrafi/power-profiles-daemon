@@ -42,7 +42,8 @@ typedef enum {
 typedef enum {
   PPD_PROFILE_POWER_SAVER  = 1 << 0,
   PPD_PROFILE_BALANCED     = 1 << 1,
-  PPD_PROFILE_PERFORMANCE  = 1 << 2
+  PPD_PROFILE_PERFORMANCE  = 1 << 2,
+  PPD_PROFILE_POWER_SAVER_TURBO_OFF = 1 << 3
 } PpdProfile;
 
 /**

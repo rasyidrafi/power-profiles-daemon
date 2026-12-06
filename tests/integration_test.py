@@ -708,13 +708,31 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 3)
+        self.assertEqual(len(profiles), 4)
         self.assertEqual(profiles[0]["Driver"], "multiple")
         self.assertEqual(profiles[0]["CpuDriver"], "intel_pstate")
         self.assertEqual(profiles[0]["Profile"], "power-saver")
 
         energy_prefs = os.path.join(dir2, "energy_performance_preference")
         self.assert_file_eventually_contains(energy_prefs, "balance_performance")
+
+        turbo_file = os.path.join(pstate_dir, "no_turbo")
+        turbo_off = GLib.Variant.new_string("power-saver-turbo-off")
+        balanced = GLib.Variant.new_string("balanced")
+        self.assertEqual(profiles[3]["Profile"], "power-saver-turbo-off")
+
+        self.set_dbus_property("ActiveProfile", turbo_off)
+        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver-turbo-off")
+        self.assert_file_eventually_contains(energy_prefs, "power")
+        self.assert_file_eventually_contains(turbo_file, "1")
+        self.set_dbus_property("ActiveProfile", balanced)
+        self.assert_file_eventually_contains(turbo_file, "0")
+
+        self.write_file_contents(turbo_file, "1")
+        self.set_dbus_property("ActiveProfile", turbo_off)
+        self.set_dbus_property("ActiveProfile", balanced)
+        self.assert_file_eventually_contains(turbo_file, "1")
+        self.write_file_contents(turbo_file, "0")
 
         # Set performance mode
         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
@@ -740,7 +758,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 3)
+        self.assertEqual(len(profiles), 4)
         self.assertEqual(profiles[0]["Driver"], "multiple")
         self.assertEqual(profiles[0]["CpuDriver"], "intel_pstate")
         self.assertEqual(profiles[0]["PlatformDriver"], "platform_profile")
@@ -976,7 +994,7 @@ class Tests(dbusmock.DBusTestCase):
         self.start_daemon()
 
         profiles = self.get_dbus_property("Profiles")
-        self.assertEqual(len(profiles), 3)
+        self.assertEqual(len(profiles), 4)
         self.assertEqual(profiles[0]["Driver"], "multiple")
         self.assertEqual(profiles[0]["CpuDriver"], "intel_pstate")
         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
