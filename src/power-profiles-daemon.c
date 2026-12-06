@@ -31,6 +31,7 @@
 #include "ppd-driver-platform.h"
 #include "ppd-action.h"
 #include "ppd-enums.h"
+#include "ppd-utils.h"
 
 #define POWER_PROFILES_DBUS_NAME          "org.freedesktop.UPower.PowerProfiles"
 #define POWER_PROFILES_DBUS_PATH          "/org/freedesktop/UPower/PowerProfiles"
